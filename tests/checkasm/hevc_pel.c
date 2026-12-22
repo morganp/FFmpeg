@@ -27,7 +27,6 @@
 #include "libavutil/intreadwrite.h"
 
 static const uint32_t pixel_mask[] = { 0xffffffff, 0x01ff01ff, 0x03ff03ff, 0x07ff07ff, 0x0fff0fff };
-static const uint32_t pixel_mask16[] = { 0x00ff00ff, 0x01ff01ff, 0x03ff03ff, 0x07ff07ff, 0x0fff0fff };
 static const int sizes[] = { -1, 4, 6, 8, 12, 16, 24, 32, 48, 64 };
 static const int weights[] = { 0, 128, 255, -1 };
 static const int denoms[] = {0, 7, -1 };
@@ -39,9 +38,13 @@ static const int offsets[] = {0, 255, -1 };
 #define randomize_buffers()                          \
     do {                                             \
         uint32_t mask = pixel_mask[bit_depth - 8];   \
+        uint32_t lsb  = bit_depth == 8 ? 0x01010101 : 0x00010001; \
+        int extreme = rnd() & 1;                     \
         int k;                                       \
         for (k = 0; k < BUF_SIZE + SRC_EXTRA; k += 4) { \
             uint32_t r = rnd() & mask;               \
+            if (extreme) /* only 0 and the maximum */ \
+                r = (r & lsb) * ((1 << bit_depth) - 1); \
             AV_WN32A(buf0 + k, r);                   \
             AV_WN32A(buf1 + k, r);                   \
         }                                            \
@@ -60,13 +63,10 @@ static const int offsets[] = {0, 255, -1 };
 #define randomize_buffers_ref()                      \
     randomize_buffers();                             \
     do {                                             \
-        uint32_t mask = pixel_mask16[bit_depth - 8]; \
         int k;                                       \
-        for (k = 0; k < BUF_SIZE; k += 2) {          \
-            uint32_t r = rnd() & mask;               \
-            AV_WN32A(ref0 + k, r);                   \
-            AV_WN32A(ref1 + k, r);                   \
-        }                                            \
+        /* the range of the filters for 14 bit intermediates */ \
+        for (k = 0; k < BUF_SIZE; k++)               \
+            ref0[k] = ref1[k] = (int)(rnd() % (2 * 22522 + 1)) - 22522; \
     } while (0)
 
 #define src0 (buf0 + 2 * 4 * MAX_PB_SIZE) /* hevc qpel functions read data from negative src pointer offsets */
@@ -93,6 +93,8 @@ static void checkasm_check_hevc_qpel(void)
         for (i = 0; i < 2; i++) {
             for (j = 0; j < 2; j++) {
                 for (idx = 1; idx < FF_ARRAY_ELEMS(sizes); idx++) {
+                    const int mx = i ? 1 + rnd() % 3 : 0;
+                    const int my = j ? 1 + rnd() % 3 : 0;
                     const char *type;
                     switch ((j << 1) | i) {
                     case 0: type = "pel_pixels"; break; // 0 0
@@ -106,8 +108,8 @@ static void checkasm_check_hevc_qpel(void)
                         int16_t *dstw0 = (int16_t *) dst0, *dstw1 = (int16_t *) dst1;
                         randomize_buffers();
                         randomize_buffers_dst();
-                        call_ref(dstw0, src0, sizes[idx] * SIZEOF_PIXEL, sizes[idx], i, j, sizes[idx]);
-                        call_new(dstw1, src1, sizes[idx] * SIZEOF_PIXEL, sizes[idx], i, j, sizes[idx]);
+                        call_ref(dstw0, src0, sizes[idx] * SIZEOF_PIXEL, sizes[idx], mx, my, sizes[idx]);
+                        call_new(dstw1, src1, sizes[idx] * SIZEOF_PIXEL, sizes[idx], mx, my, sizes[idx]);
                         checkasm_check(int16_t, dstw0, MAX_PB_SIZE * sizeof(int16_t),
                                                 dstw1, MAX_PB_SIZE * sizeof(int16_t),
                                                 sizes[idx], sizes[idx], "dst");
@@ -138,6 +140,8 @@ static void checkasm_check_hevc_qpel_uni(void)
         for (i = 0; i < 2; i++) {
             for (j = 0; j < 2; j++) {
                 for (idx = 1; idx < FF_ARRAY_ELEMS(sizes); idx++) {
+                    const int mx = i ? 1 + rnd() % 3 : 0;
+                    const int my = j ? 1 + rnd() % 3 : 0;
                     const char *type;
                     switch ((j << 1) | i) {
                     case 0: type = "pel_uni_pixels"; break; // 0 0
@@ -153,10 +157,10 @@ static void checkasm_check_hevc_qpel_uni(void)
                         CLEAR_PIXEL_RECT(dst1);
                         call_ref(dst0, dst0_stride,
                                  src0, sizes[idx] * SIZEOF_PIXEL,
-                                 sizes[idx], i, j, sizes[idx]);
+                                 sizes[idx], mx, my, sizes[idx]);
                         call_new(dst1, dst1_stride,
                                  src1, sizes[idx] * SIZEOF_PIXEL,
-                                 sizes[idx], i, j, sizes[idx]);
+                                 sizes[idx], mx, my, sizes[idx]);
                         checkasm_check_pixel_padded(dst0, dst0_stride,
                                                     dst1, dst1_stride,
                                                     sizes[idx], sizes[idx], "dst");
@@ -190,6 +194,8 @@ static void checkasm_check_hevc_qpel_uni_w(void)
         for (i = 0; i < 2; i++) {
             for (j = 0; j < 2; j++) {
                 for (idx = 1; idx < FF_ARRAY_ELEMS(sizes); idx++) {
+                    const int mx = i ? 1 + rnd() % 3 : 0;
+                    const int my = j ? 1 + rnd() % 3 : 0;
                     const char *type;
                     switch ((j << 1) | i) {
                     case 0: type = "pel_uni_w_pixels"; break; // 0 0
@@ -208,10 +214,10 @@ static void checkasm_check_hevc_qpel_uni_w(void)
                                     CLEAR_PIXEL_RECT(dst1);
                                     call_ref(dst0, dst0_stride,
                                              src0, sizes[idx] * SIZEOF_PIXEL,
-                                             sizes[idx], *denom, *wx, *ox, i, j, sizes[idx]);
+                                             sizes[idx], *denom, *wx, *ox, mx, my, sizes[idx]);
                                     call_new(dst1, dst1_stride,
                                              src1, sizes[idx] * SIZEOF_PIXEL,
-                                             sizes[idx], *denom, *wx, *ox, i, j, sizes[idx]);
+                                             sizes[idx], *denom, *wx, *ox, mx, my, sizes[idx]);
                                     checkasm_check_pixel_padded(dst0, dst0_stride,
                                                                 dst1, dst1_stride,
                                                                 sizes[idx], sizes[idx], "dst");
@@ -250,6 +256,8 @@ static void checkasm_check_hevc_qpel_bi(void)
         for (i = 0; i < 2; i++) {
             for (j = 0; j < 2; j++) {
                 for (idx = 1; idx < FF_ARRAY_ELEMS(sizes); idx++) {
+                    const int mx = i ? 1 + rnd() % 3 : 0;
+                    const int my = j ? 1 + rnd() % 3 : 0;
                     const char *type;
                     switch ((j << 1) | i) {
                     case 0: type = "pel_bi_pixels"; break; // 0 0
@@ -265,10 +273,10 @@ static void checkasm_check_hevc_qpel_bi(void)
                         CLEAR_PIXEL_RECT(dst1);
                         call_ref(dst0, dst0_stride,
                                  src0, sizes[idx] * SIZEOF_PIXEL,
-                                 ref0, sizes[idx], i, j, sizes[idx]);
+                                 ref0, sizes[idx], mx, my, sizes[idx]);
                         call_new(dst1, dst1_stride,
                                  src1, sizes[idx] * SIZEOF_PIXEL,
-                                 ref1, sizes[idx], i, j, sizes[idx]);
+                                 ref1, sizes[idx], mx, my, sizes[idx]);
                         checkasm_check_pixel_padded(dst0, dst0_stride,
                                                     dst1, dst1_stride,
                                                     sizes[idx], sizes[idx], "dst");
@@ -306,6 +314,8 @@ static void checkasm_check_hevc_qpel_bi_w(void)
         for (i = 0; i < 2; i++) {
             for (j = 0; j < 2; j++) {
                 for (idx = 1; idx < FF_ARRAY_ELEMS(sizes); idx++) {
+                    const int mx = i ? 1 + rnd() % 3 : 0;
+                    const int my = j ? 1 + rnd() % 3 : 0;
                     const char *type;
                     switch ((j << 1) | i) {
                     case 0: type = "pel_bi_w_pixels"; break; // 0 0
@@ -324,10 +334,10 @@ static void checkasm_check_hevc_qpel_bi_w(void)
                                     CLEAR_PIXEL_RECT(dst1);
                                     call_ref(dst0, dst0_stride,
                                              src0, sizes[idx] * SIZEOF_PIXEL,
-                                             ref0, sizes[idx], *denom, *wx, *wx, *ox + *ox, i, j, sizes[idx]);
+                                             ref0, sizes[idx], *denom, *wx, *wx, *ox + *ox, mx, my, sizes[idx]);
                                     call_new(dst1, dst1_stride,
                                              src1, sizes[idx] * SIZEOF_PIXEL,
-                                             ref1, sizes[idx], *denom, *wx, *wx, *ox + *ox, i, j, sizes[idx]);
+                                             ref1, sizes[idx], *denom, *wx, *wx, *ox + *ox, mx, my, sizes[idx]);
                                     checkasm_check_pixel_padded(dst0, dst0_stride,
                                                                 dst1, dst1_stride,
                                                                 sizes[idx], sizes[idx], "dst");
@@ -366,6 +376,8 @@ static void checkasm_check_hevc_epel(void)
         for (i = 0; i < 2; i++) {
             for (j = 0; j < 2; j++) {
                 for (idx = 1; idx < FF_ARRAY_ELEMS(sizes); idx++) {
+                    const int mx = i ? 1 + rnd() % 7 : 0;
+                    const int my = j ? 1 + rnd() % 7 : 0;
                     const char *type;
                     switch ((j << 1) | i) {
                     case 0: type = "pel_pixels"; break; // 0 0
@@ -379,8 +391,8 @@ static void checkasm_check_hevc_epel(void)
                         int16_t *dstw0 = (int16_t *) dst0, *dstw1 = (int16_t *) dst1;
                         randomize_buffers();
                         randomize_buffers_dst();
-                        call_ref(dstw0, src0, sizes[idx] * SIZEOF_PIXEL, sizes[idx], i, j, sizes[idx]);
-                        call_new(dstw1, src1, sizes[idx] * SIZEOF_PIXEL, sizes[idx], i, j, sizes[idx]);
+                        call_ref(dstw0, src0, sizes[idx] * SIZEOF_PIXEL, sizes[idx], mx, my, sizes[idx]);
+                        call_new(dstw1, src1, sizes[idx] * SIZEOF_PIXEL, sizes[idx], mx, my, sizes[idx]);
                         checkasm_check(int16_t, dstw0, MAX_PB_SIZE * sizeof(int16_t),
                                                 dstw1, MAX_PB_SIZE * sizeof(int16_t),
                                                 sizes[idx], sizes[idx], "dst");
@@ -411,6 +423,8 @@ static void checkasm_check_hevc_epel_uni(void)
         for (i = 0; i < 2; i++) {
             for (j = 0; j < 2; j++) {
                 for (idx = 1; idx < FF_ARRAY_ELEMS(sizes); idx++) {
+                    const int mx = i ? 1 + rnd() % 7 : 0;
+                    const int my = j ? 1 + rnd() % 7 : 0;
                     const char *type;
                     switch ((j << 1) | i) {
                     case 0: type = "pel_uni_pixels"; break; // 0 0
@@ -426,10 +440,10 @@ static void checkasm_check_hevc_epel_uni(void)
                         CLEAR_PIXEL_RECT(dst1);
                         call_ref(dst0, dst0_stride,
                                  src0, sizes[idx] * SIZEOF_PIXEL,
-                                 sizes[idx], i, j, sizes[idx]);
+                                 sizes[idx], mx, my, sizes[idx]);
                         call_new(dst1, dst1_stride,
                                  src1, sizes[idx] * SIZEOF_PIXEL,
-                                 sizes[idx], i, j, sizes[idx]);
+                                 sizes[idx], mx, my, sizes[idx]);
                         checkasm_check_pixel_padded(dst0, dst0_stride,
                                                     dst1, dst1_stride,
                                                     sizes[idx], sizes[idx], "dst");
@@ -463,6 +477,8 @@ static void checkasm_check_hevc_epel_uni_w(void)
         for (i = 0; i < 2; i++) {
             for (j = 0; j < 2; j++) {
                 for (idx = 1; idx < FF_ARRAY_ELEMS(sizes); idx++) {
+                    const int mx = i ? 1 + rnd() % 7 : 0;
+                    const int my = j ? 1 + rnd() % 7 : 0;
                     const char *type;
                     switch ((j << 1) | i) {
                     case 0: type = "pel_uni_w_pixels"; break; // 0 0
@@ -481,10 +497,10 @@ static void checkasm_check_hevc_epel_uni_w(void)
                                     CLEAR_PIXEL_RECT(dst1);
                                     call_ref(dst0, dst0_stride,
                                              src0, sizes[idx] * SIZEOF_PIXEL,
-                                             sizes[idx], *denom, *wx, *ox, i, j, sizes[idx]);
+                                             sizes[idx], *denom, *wx, *ox, mx, my, sizes[idx]);
                                     call_new(dst1, dst1_stride,
                                              src1, sizes[idx] * SIZEOF_PIXEL,
-                                             sizes[idx], *denom, *wx, *ox, i, j, sizes[idx]);
+                                             sizes[idx], *denom, *wx, *ox, mx, my, sizes[idx]);
                                     checkasm_check_pixel_padded(dst0, dst0_stride,
                                                                 dst1, dst1_stride,
                                                                 sizes[idx], sizes[idx], "dst");
@@ -523,6 +539,8 @@ static void checkasm_check_hevc_epel_bi(void)
         for (i = 0; i < 2; i++) {
             for (j = 0; j < 2; j++) {
                 for (idx = 1; idx < FF_ARRAY_ELEMS(sizes); idx++) {
+                    const int mx = i ? 1 + rnd() % 7 : 0;
+                    const int my = j ? 1 + rnd() % 7 : 0;
                     const char *type;
                     switch ((j << 1) | i) {
                     case 0: type = "pel_bi_pixels"; break; // 0 0
@@ -538,10 +556,10 @@ static void checkasm_check_hevc_epel_bi(void)
                         CLEAR_PIXEL_RECT(dst1);
                         call_ref(dst0, dst0_stride,
                                  src0, sizes[idx] * SIZEOF_PIXEL,
-                                 ref0, sizes[idx], i, j, sizes[idx]);
+                                 ref0, sizes[idx], mx, my, sizes[idx]);
                         call_new(dst1, dst1_stride,
                                  src1, sizes[idx] * SIZEOF_PIXEL,
-                                 ref1, sizes[idx], i, j, sizes[idx]);
+                                 ref1, sizes[idx], mx, my, sizes[idx]);
                         checkasm_check_pixel_padded(dst0, dst0_stride,
                                                     dst1, dst1_stride,
                                                     sizes[idx], sizes[idx], "dst");
@@ -579,6 +597,8 @@ static void checkasm_check_hevc_epel_bi_w(void)
         for (i = 0; i < 2; i++) {
             for (j = 0; j < 2; j++) {
                 for (idx = 1; idx < FF_ARRAY_ELEMS(sizes); idx++) {
+                    const int mx = i ? 1 + rnd() % 7 : 0;
+                    const int my = j ? 1 + rnd() % 7 : 0;
                     const char *type;
                     switch ((j << 1) | i) {
                     case 0: type = "pel_bi_w_pixels"; break; // 0 0
@@ -597,10 +617,10 @@ static void checkasm_check_hevc_epel_bi_w(void)
                                     CLEAR_PIXEL_RECT(dst1);
                                     call_ref(dst0, dst0_stride,
                                              src0, sizes[idx] * SIZEOF_PIXEL,
-                                             ref0, sizes[idx], *denom, *wx, *wx, *ox + *ox, i, j, sizes[idx]);
+                                             ref0, sizes[idx], *denom, *wx, *wx, *ox + *ox, mx, my, sizes[idx]);
                                     call_new(dst1, dst1_stride,
                                              src1, sizes[idx] * SIZEOF_PIXEL,
-                                             ref1, sizes[idx], *denom, *wx, *wx, *ox + *ox, i, j, sizes[idx]);
+                                             ref1, sizes[idx], *denom, *wx, *wx, *ox + *ox, mx, my, sizes[idx]);
                                     checkasm_check_pixel_padded(dst0, dst0_stride,
                                                                 dst1, dst1_stride,
                                                                 sizes[idx], sizes[idx], "dst");
