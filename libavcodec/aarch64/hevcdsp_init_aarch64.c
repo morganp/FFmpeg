@@ -212,6 +212,77 @@ static void hevc_dequant_12_neon(int16_t *coeffs, int16_t log2_size)
         member[8][0][1] =                                        \
         member[9][0][1] = ff_hevc_put_hevc_##fn##_h32_8_neon;
 
+/* Motion compensation for 10 and 12 bit. Each function handles all widths. */
+#define HBD_PUT_ARGS   (int16_t *dst, const uint8_t *src, ptrdiff_t srcstride,   \
+                        int height, intptr_t mx, intptr_t my, int width)
+#define HBD_UNI_ARGS   (uint8_t *dst, ptrdiff_t dststride,                       \
+                        const uint8_t *src, ptrdiff_t srcstride,                 \
+                        int height, intptr_t mx, intptr_t my, int width)
+#define HBD_UNI_W_ARGS (uint8_t *dst, ptrdiff_t dststride,                       \
+                        const uint8_t *src, ptrdiff_t srcstride,                 \
+                        int height, int denom, int wx, int ox,                   \
+                        intptr_t mx, intptr_t my, int width)
+#define HBD_BI_ARGS    (uint8_t *dst, ptrdiff_t dststride,                       \
+                        const uint8_t *src, ptrdiff_t srcstride,                 \
+                        const int16_t *src2, int height,                         \
+                        intptr_t mx, intptr_t my, int width)
+#define HBD_BI_W_ARGS  (uint8_t *dst, ptrdiff_t dststride,                       \
+                        const uint8_t *src, ptrdiff_t srcstride,                 \
+                        const int16_t *src2, int height,                         \
+                        int denom, int wx0, int wx1, int ox,                     \
+                        intptr_t mx, intptr_t my, int width)
+
+#define HBD_MC_PROTO_DIR(dir, depth)                                             \
+    void ff_hevc_put_hevc_qpel_##dir##_##depth##_neon       HBD_PUT_ARGS;        \
+    void ff_hevc_put_hevc_qpel_uni_##dir##_##depth##_neon   HBD_UNI_ARGS;        \
+    void ff_hevc_put_hevc_qpel_uni_w_##dir##_##depth##_neon HBD_UNI_W_ARGS;      \
+    void ff_hevc_put_hevc_qpel_bi_##dir##_##depth##_neon    HBD_BI_ARGS;         \
+    void ff_hevc_put_hevc_qpel_bi_w_##dir##_##depth##_neon  HBD_BI_W_ARGS;       \
+    void ff_hevc_put_hevc_epel_##dir##_##depth##_neon       HBD_PUT_ARGS;        \
+    void ff_hevc_put_hevc_epel_uni_##dir##_##depth##_neon   HBD_UNI_ARGS;        \
+    void ff_hevc_put_hevc_epel_uni_w_##dir##_##depth##_neon HBD_UNI_W_ARGS;      \
+    void ff_hevc_put_hevc_epel_bi_##dir##_##depth##_neon    HBD_BI_ARGS;         \
+    void ff_hevc_put_hevc_epel_bi_w_##dir##_##depth##_neon  HBD_BI_W_ARGS;
+
+#define HBD_MC_PROTO(depth)                                                      \
+    void ff_hevc_put_hevc_pel_pixels_##depth##_neon       HBD_PUT_ARGS;          \
+    void ff_hevc_put_hevc_pel_uni_w_pixels_##depth##_neon HBD_UNI_W_ARGS;        \
+    void ff_hevc_put_hevc_pel_bi_pixels_##depth##_neon    HBD_BI_ARGS;           \
+    void ff_hevc_put_hevc_pel_bi_w_pixels_##depth##_neon  HBD_BI_W_ARGS;         \
+    HBD_MC_PROTO_DIR(h,  depth)                                                  \
+    HBD_MC_PROTO_DIR(v,  depth)                                                  \
+    HBD_MC_PROTO_DIR(hv, depth)
+
+HBD_MC_PROTO(10)
+HBD_MC_PROTO(12)
+
+#define HBD_MC_SET_PEL(member, fn, depth)                                        \
+    c->put_hevc_qpel##member[i][0][0] =                                          \
+    c->put_hevc_epel##member[i][0][0] = ff_hevc_put_hevc_##fn##_##depth##_neon
+
+#define HBD_MC_SET(member, depth)                                                \
+    c->put_hevc_##member[i][0][1] = ff_hevc_put_hevc_##member##_h_##depth##_neon; \
+    c->put_hevc_##member[i][1][0] = ff_hevc_put_hevc_##member##_v_##depth##_neon; \
+    c->put_hevc_##member[i][1][1] = ff_hevc_put_hevc_##member##_hv_##depth##_neon
+
+#define HBD_MC_INIT(depth)                                                       \
+    for (int i = 0; i < FF_ARRAY_ELEMS(c->put_hevc_qpel); i++) {                 \
+        HBD_MC_SET_PEL(,       pel_pixels,       depth);                         \
+        HBD_MC_SET_PEL(_uni_w, pel_uni_w_pixels, depth);                         \
+        HBD_MC_SET_PEL(_bi,    pel_bi_pixels,    depth);                         \
+        HBD_MC_SET_PEL(_bi_w,  pel_bi_w_pixels,  depth);                         \
+        HBD_MC_SET(qpel,       depth);                                           \
+        HBD_MC_SET(qpel_uni,   depth);                                           \
+        HBD_MC_SET(qpel_uni_w, depth);                                           \
+        HBD_MC_SET(qpel_bi,    depth);                                           \
+        HBD_MC_SET(qpel_bi_w,  depth);                                           \
+        HBD_MC_SET(epel,       depth);                                           \
+        HBD_MC_SET(epel_uni,   depth);                                           \
+        HBD_MC_SET(epel_uni_w, depth);                                           \
+        HBD_MC_SET(epel_bi,    depth);                                           \
+        HBD_MC_SET(epel_bi_w,  depth);                                           \
+    }
+
 av_cold void ff_hevc_dsp_init_aarch64(HEVCDSPContext *c, const int bit_depth)
 {
     int cpu_flags = av_get_cpu_flags();
@@ -343,6 +414,8 @@ av_cold void ff_hevc_dsp_init_aarch64(HEVCDSPContext *c, const int bit_depth)
         c->sao_edge_filter[2]          =
         c->sao_edge_filter[3]          =
         c->sao_edge_filter[4]          = ff_hevc_sao_edge_filter_16x16_10_neon;
+
+        HBD_MC_INIT(10)
     }
     if (bit_depth == 12) {
         c->hevc_h_loop_filter_luma     = ff_hevc_h_loop_filter_luma_12_neon;
@@ -363,5 +436,7 @@ av_cold void ff_hevc_dsp_init_aarch64(HEVCDSPContext *c, const int bit_depth)
         c->sao_edge_filter[2]          =
         c->sao_edge_filter[3]          =
         c->sao_edge_filter[4]          = ff_hevc_sao_edge_filter_16x16_12_neon;
+
+        HBD_MC_INIT(12)
     }
 }
