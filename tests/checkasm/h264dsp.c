@@ -35,14 +35,25 @@ static const uint32_t pixel_mask_lf[3] = { 0xff0fff0f, 0x01ff000f, 0x03ff000f };
 #define SIZEOF_COEF  (2 * ((bit_depth + 7) / 8))
 #define PIXEL_STRIDE 16
 
-#define randomize_buffers(idx)                                               \
+/* Four bytes of random pixels, or of pixels that are either 0 or the maximum */
+static uint32_t rnd_pixels(uint32_t mask, int extreme)
+{
+    uint32_t r = rnd();
+    if (!extreme)
+        return r & mask;
+    if (mask == 0xffffffff)
+        return (r & 0x01010101) * 0xff;
+    return (r & 0x00010001) * (mask & 0xffff);
+}
+
+#define randomize_buffers(idx, extreme)                                      \
     do {                                                                     \
         int x, y;                                                            \
         uint32_t mask = pixel_mask[(idx)];                                   \
         for (y = 0; y < sz; y++) {                                           \
             for (x = 0; x < PIXEL_STRIDE; x += 4) {                          \
-                AV_WN32A(src + y * PIXEL_STRIDE + x, rnd() & mask);          \
-                AV_WN32A(dst + y * PIXEL_STRIDE + x, rnd() & mask);          \
+                AV_WN32A(src + y * PIXEL_STRIDE + x, rnd_pixels(mask, extreme)); \
+                AV_WN32A(dst + y * PIXEL_STRIDE + x, rnd_pixels(mask, extreme)); \
             }                                                                \
             for (x = 0; x < sz; x++) {                                       \
                 if (bit_depth == 8) {                                        \
@@ -198,13 +209,6 @@ static void check_idct(void)
                     "add_pixels%d_%dbpp",
                 };
 
-                randomize_buffers(i);
-
-                if (sz == 4)
-                    dct4x4(coef, bit_depth);
-                else
-                    dct8x8(coef, bit_depth);
-
                 switch ((sz << 2) | dc) {
                 case (4 << 2) | 0: idct = h.idct_add; break;
                 case (4 << 2) | 1: idct = h.idct_dc_add; break;
@@ -215,23 +219,33 @@ static void check_idct(void)
                 }
 
                 if (check_func(idct, fmts[dc], sz, bit_depth)) {
-                    for (align = 0; align < 16; align += sz * SIZEOF_PIXEL) {
-                        uint8_t *dst1 = dst1_base + align;
-                        if (dc) {
-                            memset(subcoef0, 0, sz * sz * SIZEOF_COEF);
-                            memcpy(subcoef0, coef, SIZEOF_COEF);
-                        } else {
-                            memcpy(subcoef0, coef, sz * sz * SIZEOF_COEF);
+                    /* 8 bit coefficients may overflow with extreme residuals */
+                    for (int extreme = 0; extreme <= (bit_depth > 8); extreme++) {
+                        randomize_buffers(i, extreme);
+                        if (sz == 4)
+                            dct4x4(coef, bit_depth);
+                        else
+                            dct8x8(coef, bit_depth);
+
+                        for (align = 0; align < 16; align += sz * SIZEOF_PIXEL) {
+                            uint8_t *dst1 = dst1_base + align;
+                            if (dc) {
+                                memset(subcoef0, 0, sz * sz * SIZEOF_COEF);
+                                memcpy(subcoef0, coef, SIZEOF_COEF);
+                            } else {
+                                memcpy(subcoef0, coef, sz * sz * SIZEOF_COEF);
+                            }
+                            memcpy(dst0, dst, sz * PIXEL_STRIDE);
+                            memcpy(dst1, dst, sz * PIXEL_STRIDE);
+                            memcpy(subcoef1, subcoef0, sz * sz * SIZEOF_COEF);
+                            call_ref(dst0, subcoef0, PIXEL_STRIDE);
+                            call_new(dst1, subcoef1, PIXEL_STRIDE);
+                            if (memcmp(dst0, dst1, sz * PIXEL_STRIDE) ||
+                                memcmp(subcoef0, subcoef1, sz * sz * SIZEOF_COEF))
+                                fail();
+                            if (!extreme)
+                                bench_new(dst1, subcoef1, sz * SIZEOF_PIXEL);
                         }
-                        memcpy(dst0, dst, sz * PIXEL_STRIDE);
-                        memcpy(dst1, dst, sz * PIXEL_STRIDE);
-                        memcpy(subcoef1, subcoef0, sz * sz * SIZEOF_COEF);
-                        call_ref(dst0, subcoef0, PIXEL_STRIDE);
-                        call_new(dst1, subcoef1, PIXEL_STRIDE);
-                        if (memcmp(dst0, dst1, sz * PIXEL_STRIDE) ||
-                            memcmp(subcoef0, subcoef1, sz * sz * SIZEOF_COEF))
-                            fail();
-                        bench_new(dst1, subcoef1, sz * SIZEOF_PIXEL);
                     }
                 }
             }
@@ -287,7 +301,7 @@ static void check_idct_multiple(void)
                 int offset = (block_y * 16 + block_x) * SIZEOF_PIXEL;
                 int nnz = rnd() % 3;
 
-                randomize_buffers(bit_depth - 8);
+                randomize_buffers(bit_depth - 8, bit_depth > 8 && (rnd() & 1));
                 if (sz == 4)
                     dct4x4(coef, bit_depth);
                 else
@@ -367,7 +381,7 @@ static void check_idct_add8(void)
                     int nnz = rnd() % 3;
                     int16_t *cblk = &coef_full[i * 16 * SIZEOF_COEF / 2];
 
-                    randomize_buffers(bit_depth - 8);
+                    randomize_buffers(bit_depth - 8, bit_depth > 8 && (rnd() & 1));
                     dct4x4(coef, bit_depth);
 
                     if (nnz > 1)
@@ -451,6 +465,23 @@ static void check_idct_dequant(void)
 }
 
 
+/* Pixels close to a common level, so that most of them pass the thresholds of
+ * the loop filters. The levels 0 and maximum exercise the final clipping. */
+static void fill_smooth(uint8_t *buf, int size, int bit_depth)
+{
+    int max   = (1 << bit_depth) - 1;
+    int level = (rnd() % 3) * max / 2;
+    int range = 2 << (rnd() % (bit_depth - 2));
+
+    for (int i = 0; i < size / SIZEOF_PIXEL; i++) {
+        int v = av_clip(level + (int)(rnd() % (2 * range + 1)) - range, 0, max);
+        if (bit_depth == 8)
+            buf[i] = v;
+        else
+            AV_WN16A(buf + 2 * i, v);
+    }
+}
+
 static void check_loop_filter(void)
 {
     enum {
@@ -480,7 +511,7 @@ static void check_loop_filter(void)
             c = c*9/10;
         }
 
-#define CHECK_LOOP_FILTER(name, align, idc)                             \
+#define CHECK_LOOP_FILTER(name, align, idc, chroma)                     \
         do {                                                            \
             if (check_func(h.name, #name #idc "_%dbpp", bit_depth)) {   \
                 for (int j = 0; j < N; ++j) {                           \
@@ -501,19 +532,41 @@ static void check_loop_filter(void)
                     }                                                   \
                     bench_new(dst1 + off, 32, alphas[j], betas[j], tc0[j]);\
                 }                                                       \
+                for (int j = 0; j < 8 * N; ++j) {                       \
+                    intptr_t off = 8 * 32 + (j & 15) * 4 * !align;      \
+                    int k = j % N;                                      \
+                    int alpha = alphas[k] >> (bit_depth - 8);           \
+                    int beta  = betas[k]  >> (bit_depth - 8);           \
+                    int8_t tc[4];                                       \
+                    /* tc0 is -1 for luma and 0 for chroma if bS is 0 */\
+                    for (int i = 0; i < 4; i++)                         \
+                        tc[i] = rnd() & 3 ? tc0[k][i] + chroma : chroma - 1;\
+                    fill_smooth(dst, 32 * 16 * 2, bit_depth);           \
+                    memcpy(dst0, dst, 32 * 16 * 2);                     \
+                    memcpy(dst1, dst, 32 * 16 * 2);                     \
+                    call_ref(dst0 + off, 32, alpha, beta, tc);          \
+                    call_new(dst1 + off, 32, alpha, beta, tc);          \
+                    if (memcmp(dst0, dst1, 32 * 16 * SIZEOF_PIXEL)) {   \
+                        fprintf(stderr, #name #idc ": smooth, alpha:%d "\
+                                "beta:%d tc0:{%d,%d,%d,%d}\n", alpha, beta,\
+                                tc[0], tc[1], tc[2], tc[3]);            \
+                        fail();                                         \
+                        break;                                          \
+                    }                                                   \
+                }                                                       \
             }                                                           \
         } while (0)
 
-        CHECK_LOOP_FILTER(v_loop_filter_luma, 1,);
-        CHECK_LOOP_FILTER(h_loop_filter_luma, 0,);
-        CHECK_LOOP_FILTER(h_loop_filter_luma_mbaff, 0,);
-        CHECK_LOOP_FILTER(v_loop_filter_chroma, 1,);
-        CHECK_LOOP_FILTER(h_loop_filter_chroma, 0,);
-        CHECK_LOOP_FILTER(h_loop_filter_chroma_mbaff, 0,);
+        CHECK_LOOP_FILTER(v_loop_filter_luma, 1, , 0);
+        CHECK_LOOP_FILTER(h_loop_filter_luma, 0, , 0);
+        CHECK_LOOP_FILTER(h_loop_filter_luma_mbaff, 0, , 0);
+        CHECK_LOOP_FILTER(v_loop_filter_chroma, 1, , 1);
+        CHECK_LOOP_FILTER(h_loop_filter_chroma, 0, , 1);
+        CHECK_LOOP_FILTER(h_loop_filter_chroma_mbaff, 0, , 1);
 
         ff_h264dsp_init(&h, bit_depth, 2);
-        CHECK_LOOP_FILTER(h_loop_filter_chroma, 0, 422);
-        CHECK_LOOP_FILTER(h_loop_filter_chroma_mbaff, 0, 422);
+        CHECK_LOOP_FILTER(h_loop_filter_chroma, 0, 422, 1);
+        CHECK_LOOP_FILTER(h_loop_filter_chroma_mbaff, 0, 422, 1);
 #undef CHECK_LOOP_FILTER
     }
 }
@@ -562,6 +615,22 @@ static void check_loop_filter_intra(void)
                     }                                                   \
                     bench_new(dst1 + off, 32, alphas[j], betas[j]);     \
                 }                                                       \
+                for (int j = 0; j < 8 * N; ++j) {                       \
+                    intptr_t off = 8 * 32 + (j & 15) * 4 * !align;      \
+                    int alpha = alphas[j % N] >> (bit_depth - 8);       \
+                    int beta  = betas[j % N]  >> (bit_depth - 8);       \
+                    fill_smooth(dst, 32 * 16 * 2, bit_depth);           \
+                    memcpy(dst0, dst, 32 * 16 * 2);                     \
+                    memcpy(dst1, dst, 32 * 16 * 2);                     \
+                    call_ref(dst0 + off, 32, alpha, beta);              \
+                    call_new(dst1 + off, 32, alpha, beta);              \
+                    if (memcmp(dst0, dst1, 32 * 16 * SIZEOF_PIXEL)) {   \
+                        fprintf(stderr, #name #idc ": smooth, alpha:%d "\
+                                "beta:%d\n", alpha, beta);              \
+                        fail();                                         \
+                        break;                                          \
+                    }                                                   \
+                }                                                       \
             }                                                           \
         } while (0)
 
@@ -600,6 +669,7 @@ static void check_weight(void)
                      hgt >= FFMAX(2, w / 2); hgt >>= 1) {
                     for (int i = 0; i < 32; i++) {
                         int stride = 32 * SIZEOF_PIXEL;
+                        int extreme = bit_depth > 8 && (i & 1);
                         int log2_denom = rnd() % 8;
                         int weight = (rnd() % 256) - 128;
                         int offset = (rnd() % 256) - 128;
@@ -607,7 +677,7 @@ static void check_weight(void)
                         memset(dst, 0, 32 * 32 * 2);
                         for (int y = 0; y < hgt; y++) {
                             for (int x = 0; x < w * SIZEOF_PIXEL; x += 4) {
-                                AV_WN32A(dst + y * stride + x, rnd() & mask);
+                                AV_WN32A(dst + y * stride + x, rnd_pixels(mask, extreme));
                             }
                         }
                         memcpy(dst0, dst, 32 * 32 * 2);
@@ -648,6 +718,7 @@ static void check_biweight(void)
                      hgt >= FFMAX(2, w / 2); hgt >>= 1) {
                     for (int i = 0; i < 32; i++) {
                         int stride = 32 * SIZEOF_PIXEL;
+                        int extreme = bit_depth > 8 && (i & 1);
                         // Spec allows for 0 <= log2_denom <= 7 regardless
                         // of bit depth, but x86 asm impl. is bit accurate
                         // only up to 6 for 8bpp.
@@ -669,8 +740,8 @@ static void check_biweight(void)
                         memset(src, 0, 32 * 32 * 2);
                         for (int y = 0; y < hgt; y++) {
                             for (int x = 0; x < w * SIZEOF_PIXEL; x += 4) {
-                                AV_WN32A(dst + y * stride + x, rnd() & mask);
-                                AV_WN32A(src + y * stride + x, rnd() & mask);
+                                AV_WN32A(dst + y * stride + x, rnd_pixels(mask, extreme));
+                                AV_WN32A(src + y * stride + x, rnd_pixels(mask, extreme));
                             }
                         }
                         memcpy(dst0, dst, 32 * 32 * 2);
