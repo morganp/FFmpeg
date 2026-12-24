@@ -450,3 +450,113 @@ endconst
         h264_chroma_mc4 put, vc1
         h264_chroma_mc4 avg, vc1
 #endif
+
+/*
+ * 9 and 10 bit chroma. The weights sum to 64, so the sums of 10 bit samples
+ * reach at most 65472 and fit in unsigned 16 bit elements.
+ *
+ * chroma_mc(uint8_t *dst, const uint8_t *src, ptrdiff_t stride, int h, int x, int y)
+ */
+.macro  chroma_store_10 type, q
+  .ifc \type,avg
+        ldr             \q\()22, [x0]
+        ldr             \q\()23, [x0, x2]
+        urhadd          v20.8h, v20.8h, v22.8h
+        urhadd          v21.8h, v21.8h, v23.8h
+  .endif
+        str             \q\()20, [x0]
+        str             \q\()21, [x0, x2]
+        add             x0,  x0,  x2, lsl #1
+.endm
+
+.macro  h264_chroma_mc_10 type, w, q
+function ff_\type\()_h264_chroma_mc\w\()_neon_10, export=1
+        mov             w6,  #8
+        orr             w9,  w4,  w5
+        sub             w7,  w6,  w4
+        sub             w8,  w6,  w5
+        cbz             w9,  5f
+        dup             v0.8h,  w7                      // 8 - x
+        dup             v1.8h,  w4                      // x
+        dup             v2.8h,  w8                      // 8 - y
+        dup             v3.8h,  w5                      // y
+        cbz             w4,  3f
+        cbz             w5,  4f
+
+        ldr             \q\()4,  [x1]
+        ldur            \q\()5,  [x1, #2]
+        add             x1,  x1,  x2
+        mul             v16.8h, v4.8h,  v0.8h
+        mla             v16.8h, v5.8h,  v1.8h
+2:      ldr             \q\()4,  [x1]                   // both directions
+        ldur            \q\()5,  [x1, #2]
+        add             x1,  x1,  x2
+        ldr             \q\()6,  [x1]
+        ldur            \q\()7,  [x1, #2]
+        add             x1,  x1,  x2
+        subs            w3,  w3,  #2
+        mul             v17.8h, v4.8h,  v0.8h
+        mul             v18.8h, v6.8h,  v0.8h
+        mla             v17.8h, v5.8h,  v1.8h
+        mla             v18.8h, v7.8h,  v1.8h
+        mul             v20.8h, v16.8h, v2.8h
+        mul             v21.8h, v17.8h, v2.8h
+        mla             v20.8h, v17.8h, v3.8h
+        mla             v21.8h, v18.8h, v3.8h
+        mov             v16.16b, v18.16b
+        urshr           v20.8h, v20.8h, #6
+        urshr           v21.8h, v21.8h, #6
+        chroma_store_10 \type, \q
+        b.gt            2b
+        ret
+
+3:      ldr             \q\()4,  [x1]                   // vertical only
+        add             x1,  x1,  x2
+1:      ldr             \q\()5,  [x1]
+        ldr             \q\()6,  [x1, x2]
+        add             x1,  x1,  x2, lsl #1
+        subs            w3,  w3,  #2
+        mul             v20.8h, v4.8h,  v2.8h
+        mul             v21.8h, v5.8h,  v2.8h
+        mla             v20.8h, v5.8h,  v3.8h
+        mla             v21.8h, v6.8h,  v3.8h
+        mov             v4.16b, v6.16b
+        urshr           v20.8h, v20.8h, #3
+        urshr           v21.8h, v21.8h, #3
+        chroma_store_10 \type, \q
+        b.gt            1b
+        ret
+
+4:      ldr             \q\()4,  [x1]                   // horizontal only
+        ldur            \q\()5,  [x1, #2]
+        add             x1,  x1,  x2
+        ldr             \q\()6,  [x1]
+        ldur            \q\()7,  [x1, #2]
+        add             x1,  x1,  x2
+        subs            w3,  w3,  #2
+        mul             v20.8h, v4.8h,  v0.8h
+        mul             v21.8h, v6.8h,  v0.8h
+        mla             v20.8h, v5.8h,  v1.8h
+        mla             v21.8h, v7.8h,  v1.8h
+        urshr           v20.8h, v20.8h, #3
+        urshr           v21.8h, v21.8h, #3
+        chroma_store_10 \type, \q
+        b.gt            4b
+        ret
+
+5:      ldr             \q\()20, [x1]                   // full sample
+        ldr             \q\()21, [x1, x2]
+        add             x1,  x1,  x2, lsl #1
+        subs            w3,  w3,  #2
+        chroma_store_10 \type, \q
+        b.gt            5b
+        ret
+endfunc
+.endm
+
+        h264_chroma_mc_10 put, 8, q
+        h264_chroma_mc_10 avg, 8, q
+        h264_chroma_mc_10 put, 4, d
+        h264_chroma_mc_10 avg, 4, d
+        h264_chroma_mc_10 put, 2, s
+        h264_chroma_mc_10 avg, 2, s
