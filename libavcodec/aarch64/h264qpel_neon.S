@@ -1465,3 +1465,249 @@ endfunc
 
         h264_qpel16_10  put
         h264_qpel16_10  avg
+
+/*
+ * 10 bit centre positions (mc22) and the averages of the centre with a
+ * horizontal (mc21, mc23) or vertical (mc12, mc32) half sample.
+ *
+ * The first filter pass has a range of -10230 to 42966, so it fits in 16 bits
+ * once 10240 is subtracted. That bias is 320 after the first shift by 5, and
+ * again 320 after the shift by 10 that ends the second pass.
+ *
+ * The first pass runs in the direction of the half sample that is averaged,
+ * as the first pass output then also gives that half sample. The functions
+ * filter 8 columns and w12 rows, which must be a multiple of 8.
+ *
+ *   v6.h[0] 5     v6.h[1] 20
+ */
+
+// Unrounded horizontal filter of the row at x1, clobbers v0-v4, v24, v25
+.macro  hv_first_h_10   d
+        ld1             {v24.8h, v25.8h}, [x1], x2
+        ext             v0.16b,     v24.16b,     v25.16b,    #10
+        ext             v1.16b,     v24.16b,     v25.16b,    #2
+        ext             v2.16b,     v24.16b,     v25.16b,    #8
+        ext             v3.16b,     v24.16b,     v25.16b,    #4
+        ext             v4.16b,     v24.16b,     v25.16b,    #6
+        add             \d\().8h,   v24.8h,      v0.8h
+        add             v1.8h,      v1.8h,       v2.8h
+        add             v3.8h,      v3.8h,       v4.8h
+        sub             \d\().8h,   \d\().8h,    v28.8h
+        mla             \d\().8h,   v3.8h,       v6.h[1]
+        mls             \d\().8h,   v1.8h,       v6.h[0]
+.endm
+
+// Second pass, returns the biased result in \lo
+.macro  hv_second_10    lo,  hi,  t0,  t1,  t2,  t3,  t4,  t5
+        saddl           \lo\().4s,  \t0\().4h,   \t5\().4h
+        saddl2          \hi\().4s,  \t0\().8h,   \t5\().8h
+        smlal           \lo\().4s,  \t2\().4h,   v6.h[1]
+        smlal2          \hi\().4s,  \t2\().8h,   v6.h[1]
+        smlal           \lo\().4s,  \t3\().4h,   v6.h[1]
+        smlal2          \hi\().4s,  \t3\().8h,   v6.h[1]
+        smlsl           \lo\().4s,  \t1\().4h,   v6.h[0]
+        smlsl2          \hi\().4s,  \t1\().8h,   v6.h[0]
+        smlsl           \lo\().4s,  \t4\().4h,   v6.h[0]
+        smlsl2          \hi\().4s,  \t4\().8h,   v6.h[0]
+        rshrn           \lo\().4h,  \lo\().4s,   #10
+        rshrn2          \lo\().8h,  \hi\().4s,   #10
+.endm
+
+// Remove the bias and clip
+.macro  hv_clip_10      r,  bias,  max,  zero
+        add             \r\().8h,   \r\().8h,    \bias\().8h
+        smax            \r\().8h,   \r\().8h,    \zero\().8h
+        smin            \r\().8h,   \r\().8h,    \max\().8h
+.endm
+
+// \half is empty, or the first pass row to average with
+.macro  hv_row_10       type,  t0,  t1,  t2,  t3,  t4,  t5,  half
+        hv_first_h_10   \t5
+        hv_second_10    v0,  v1,  \t0,  \t1,  \t2,  \t3,  \t4,  \t5
+        hv_clip_10      v0,  v29, v30, v31
+  .ifnb \half
+        srshr           v2.8h,      \half\().8h, #5
+        hv_clip_10      v2,  v29, v30, v31
+        urhadd          v0.8h,      v0.8h,       v2.8h
+  .endif
+  .ifc \type,avg
+        ld1             {v3.8h},    [x0]
+        urhadd          v0.8h,      v0.8h,       v3.8h
+  .endif
+        st1             {v0.8h},    [x0], x2
+.endm
+
+// \row is empty, 0 or 1: the row of the horizontal half samples, if any
+.macro  h264_qpel8_hv_10 type, row
+function \type\()_h264_qpel8_hv\row\()_lowpass_neon_10
+        lowpass_const   w3
+        movi            v28.8h,     #0x28,       lsl #8 // 10240
+        mov             w3,  #320
+        mvni            v30.8h,     #0xFC,       lsl #8 // 1023 for clipping
+        dup             v29.8h,     w3
+        movi            v31.8h,     #0
+        sub             x1,  x1,  x2, lsl #1
+        sub             x1,  x1,  #4
+        hv_first_h_10   v16
+        hv_first_h_10   v17
+        hv_first_h_10   v18
+        hv_first_h_10   v19
+        hv_first_h_10   v20
+1:
+        subs            w12, w12, #8
+  .ifb \row
+        hv_row_10       \type,  v16, v17, v18, v19, v20, v21
+        hv_row_10       \type,  v17, v18, v19, v20, v21, v22
+        hv_row_10       \type,  v18, v19, v20, v21, v22, v23
+        hv_row_10       \type,  v19, v20, v21, v22, v23, v16
+        hv_row_10       \type,  v20, v21, v22, v23, v16, v17
+        hv_row_10       \type,  v21, v22, v23, v16, v17, v18
+        hv_row_10       \type,  v22, v23, v16, v17, v18, v19
+        hv_row_10       \type,  v23, v16, v17, v18, v19, v20
+  .elseif \row == 0
+        hv_row_10       \type,  v16, v17, v18, v19, v20, v21, v18
+        hv_row_10       \type,  v17, v18, v19, v20, v21, v22, v19
+        hv_row_10       \type,  v18, v19, v20, v21, v22, v23, v20
+        hv_row_10       \type,  v19, v20, v21, v22, v23, v16, v21
+        hv_row_10       \type,  v20, v21, v22, v23, v16, v17, v22
+        hv_row_10       \type,  v21, v22, v23, v16, v17, v18, v23
+        hv_row_10       \type,  v22, v23, v16, v17, v18, v19, v16
+        hv_row_10       \type,  v23, v16, v17, v18, v19, v20, v17
+  .else
+        hv_row_10       \type,  v16, v17, v18, v19, v20, v21, v19
+        hv_row_10       \type,  v17, v18, v19, v20, v21, v22, v20
+        hv_row_10       \type,  v18, v19, v20, v21, v22, v23, v21
+        hv_row_10       \type,  v19, v20, v21, v22, v23, v16, v22
+        hv_row_10       \type,  v20, v21, v22, v23, v16, v17, v23
+        hv_row_10       \type,  v21, v22, v23, v16, v17, v18, v16
+        hv_row_10       \type,  v22, v23, v16, v17, v18, v19, v17
+        hv_row_10       \type,  v23, v16, v17, v18, v19, v20, v18
+  .endif
+        b.ne            1b
+        ret
+endfunc
+.endm
+
+// Vertical filter first. \r0-\r5 are the numbers of the left register of each
+// row, the right one follows it. The half samples come from first pass column
+// \col, which is v4 for x or v5 for x + 1.
+.macro  vh_row_10       type,  col,  r0,  r1,  r2,  r3,  r4,  r5,  n0,  n1,  n2,  n3,  n4,  n5
+        ld1             {\r5\().8h, \n5\().8h}, [x1], x2
+        add             v0.8h,      \r0\().8h,   \r5\().8h
+        add             v3.8h,      \n0\().8h,   \n5\().8h
+        add             v1.8h,      \r1\().8h,   \r4\().8h
+        add             v4.8h,      \n1\().8h,   \n4\().8h
+        add             v2.8h,      \r2\().8h,   \r3\().8h
+        add             v5.8h,      \n2\().8h,   \n3\().8h
+        sub             v0.8h,      v0.8h,       v8.8h
+        sub             v3.8h,      v3.8h,       v8.8h
+        mla             v0.8h,      v2.8h,       v6.h[1]
+        mla             v3.8h,      v5.8h,       v6.h[1]
+        mls             v0.8h,      v1.8h,       v6.h[0]
+        mls             v3.8h,      v4.8h,       v6.h[0]
+        ext             v1.16b,     v0.16b,      v3.16b,     #10
+        ext             v2.16b,     v0.16b,      v3.16b,     #2
+        ext             v4.16b,     v0.16b,      v3.16b,     #4
+        ext             v5.16b,     v0.16b,      v3.16b,     #6
+        ext             v3.16b,     v0.16b,      v3.16b,     #8
+        hv_second_10    v7,  v1,  v0,  v2,  v4,  v5,  v3,  v1
+        srshr           \col\().8h, \col\().8h,  #5
+        hv_clip_10      v7,  v9,  v10, v11
+        hv_clip_10      \col, v9, v10, v11
+        urhadd          v7.8h,      v7.8h,       \col\().8h
+  .ifc \type,avg
+        ld1             {v0.8h},    [x0]
+        urhadd          v7.8h,      v7.8h,       v0.8h
+  .endif
+        st1             {v7.8h},    [x0], x2
+.endm
+
+.macro  h264_qpel8_vh_10 type, name, col
+function \type\()_h264_qpel8_vh\name\()_lowpass_neon_10
+        lowpass_const   w3
+        stp             d8,  d9,  [sp, #-32]!
+        stp             d10, d11, [sp, #16]
+        movi            v8.8h,      #0x28,       lsl #8 // 10240
+        mov             w3,  #320
+        mvni            v10.8h,     #0xFC,       lsl #8 // 1023 for clipping
+        dup             v9.8h,      w3
+        movi            v11.8h,     #0
+        sub             x1,  x1,  x2, lsl #1
+        sub             x1,  x1,  #4
+        ld1             {v16.8h, v17.8h}, [x1], x2
+        ld1             {v18.8h, v19.8h}, [x1], x2
+        ld1             {v20.8h, v21.8h}, [x1], x2
+        ld1             {v22.8h, v23.8h}, [x1], x2
+        ld1             {v24.8h, v25.8h}, [x1], x2
+1:
+        subs            w12, w12, #8
+        vh_row_10       \type, \col, v16, v18, v20, v22, v24, v26, v17, v19, v21, v23, v25, v27
+        vh_row_10       \type, \col, v18, v20, v22, v24, v26, v28, v19, v21, v23, v25, v27, v29
+        vh_row_10       \type, \col, v20, v22, v24, v26, v28, v30, v21, v23, v25, v27, v29, v31
+        vh_row_10       \type, \col, v22, v24, v26, v28, v30, v16, v23, v25, v27, v29, v31, v17
+        vh_row_10       \type, \col, v24, v26, v28, v30, v16, v18, v25, v27, v29, v31, v17, v19
+        vh_row_10       \type, \col, v26, v28, v30, v16, v18, v20, v27, v29, v31, v17, v19, v21
+        vh_row_10       \type, \col, v28, v30, v16, v18, v20, v22, v29, v31, v17, v19, v21, v23
+        vh_row_10       \type, \col, v30, v16, v18, v20, v22, v24, v31, v17, v19, v21, v23, v25
+        b.ne            1b
+        ldp             d10, d11, [sp, #16]
+        ldp             d8,  d9,  [sp], #32
+        ret
+endfunc
+.endm
+
+.macro  h264_qpel_centre_10 type, mc, name
+function ff_\type\()_h264_qpel16_\mc\()_neon_10, export=1
+        mov             x14, x30
+        mov             x8,  x0
+        mov             x9,  x1
+        mov             w12, #16
+        bl              \type\()_h264_qpel8_\name\()_lowpass_neon_10
+        add             x0,  x8,  #16
+        add             x1,  x9,  #16
+        mov             w12, #16
+        mov             x30, x14
+        b               \type\()_h264_qpel8_\name\()_lowpass_neon_10
+endfunc
+
+function ff_\type\()_h264_qpel8_\mc\()_neon_10, export=1
+        mov             w12, #8
+        b               \type\()_h264_qpel8_\name\()_lowpass_neon_10
+endfunc
+.endm
+
+.macro  h264_qpel_centres_10 type
+        h264_qpel8_hv_10    \type
+        h264_qpel8_hv_10    \type, 0
+        h264_qpel8_hv_10    \type, 1
+        h264_qpel8_vh_10    \type, 0, v4
+        h264_qpel8_vh_10    \type, 1, v5
+        h264_qpel_centre_10 \type, mc22, hv
+        h264_qpel_centre_10 \type, mc21, hv0
+        h264_qpel_centre_10 \type, mc23, hv1
+        h264_qpel_centre_10 \type, mc12, vh0
+        h264_qpel_centre_10 \type, mc32, vh1
+.endm
+
+        h264_qpel_centres_10 put
+        h264_qpel_centres_10 avg
+
+// Full sample average. The compiler does as well for the other mc00 cases.
+function ff_avg_h264_qpel16_mc00_neon_10, export=1
+        mov             w3,  #16
+        mov             x4,  x0
+1:
+        ld1             {v0.8h, v1.8h}, [x1], x2
+        ld1             {v2.8h, v3.8h}, [x1], x2
+        ld1             {v4.8h, v5.8h}, [x4], x2
+        ld1             {v6.8h, v7.8h}, [x4], x2
+        subs            w3,  w3,  #2
+        urhadd          v0.8h,      v0.8h,       v4.8h
+        urhadd          v1.8h,      v1.8h,       v5.8h
+        urhadd          v2.8h,      v2.8h,       v6.8h
+        urhadd          v3.8h,      v3.8h,       v7.8h
+        st1             {v0.8h, v1.8h}, [x0], x2
+        st1             {v2.8h, v3.8h}, [x0], x2
+        b.ne            1b
+        ret
+endfunc
