@@ -1,3 +1,11 @@
+FATE_API_AAC-$(CONFIG_AAC_DECODER)       += fate-api-aac
+FATE_API_AAC-$(CONFIG_AAC_FIXED_DECODER) += fate-api-aac_fixed
+FATE_API_AAC-$(CONFIG_AAC_LATM_DECODER)  += fate-api-aac_latm
+FATE_API-yes += $(FATE_API_AAC-yes)
+$(FATE_API_AAC-yes): $(APITESTSDIR)/api-aac-test$(EXESUF)
+$(FATE_API_AAC-yes): CMD = run $(APITESTSDIR)/api-aac-test$(EXESUF) $(@:fate-api-%=%)
+$(FATE_API_AAC-yes): CMP = null
+
 FATE_API-$(CONFIG_VC1_PARSER) += fate-api-vc1-parser
 fate-api-vc1-parser: $(APITESTSDIR)/api-vc1-parser-test$(EXESUF)
 fate-api-vc1-parser: CMD = run $(APITESTSDIR)/api-vc1-parser-test$(EXESUF)
@@ -119,6 +127,14 @@ FATE_API_SAMPLES-$(call DEMDEC, H264, H264) += fate-api-h264-slice
 fate-api-h264-slice: $(APITESTSDIR)/api-h264-slice-test$(EXESUF)
 fate-api-h264-slice: CMD = run $(APITESTSDIR)/api-h264-slice-test$(EXESUF) 2 $(TARGET_SAMPLES)/h264/crew_cif.nal
 
+FATE_API_SAMPLES-$(call DEMDEC, MATROSKA, VP8) += fate-api-get-format-vp8
+fate-api-get-format-vp8: $(APITESTSDIR)/api-get-format-test$(EXESUF)
+fate-api-get-format-vp8: CMD = run $(APITESTSDIR)/api-get-format-test$(EXESUF) $(TARGET_SAMPLES)/vp8/frame_size_change.webm 30
+
+FATE_API_SAMPLES-$(call DEMDEC, IVF, VP9) += fate-api-get-format-vp9
+fate-api-get-format-vp9: $(APITESTSDIR)/api-get-format-test$(EXESUF)
+fate-api-get-format-vp9: CMD = run $(APITESTSDIR)/api-get-format-test$(EXESUF) $(TARGET_SAMPLES)/vp9-test-vectors/vp90-2-05-resize.ivf 10
+
 FATE_API-yes += $(if $(findstring fate-lavf-flv,$(FATE_LAVF_CONTAINER)),fate-api-seek)
 fate-api-seek: $(APITESTSDIR)/api-seek-test$(EXESUF) fate-lavf-flv
 fate-lavf-flv: KEEP_FILES ?= 1
@@ -146,6 +162,21 @@ fate-api-mov-subtitle-fragment: CMP = null
 FATE_API-$(call ALLYES, MP4_MUXER MOV_DEMUXER FILE_PROTOCOL) += fate-api-mov-unused-aac-stsd
 fate-api-mov-unused-aac-stsd: $(APITESTSDIR)/api-movenc-test$(EXESUF)
 fate-api-mov-unused-aac-stsd: CMD = run $(APITESTSDIR)/api-movenc-test$(EXESUF) -a $(TARGET_PATH)/tests/data/fate/api-mov-unused-aac-stsd.mp4
+
+FATE_API_BUFFERS-yes                        += frame-props frame-size full-queue params-audio \
+                                               params-invalid params-video refs requests \
+                                               samples unknown-layout
+FATE_API_BUFFERS-$(CONFIG_ARESAMPLE_FILTER) += sink-audio
+FATE_API_BUFFERS-$(CONFIG_FPS_FILTER)       += eof-pts
+FATE_API_BUFFERS-$(CONFIG_NULL_FILTER)      += push
+FATE_API_BUFFERS-$(CONFIG_SCALE_FILTER)     += sink-video
+FATE_API_BUFFERS-$(CONFIG_TRIM_FILTER)      += status
+FATE_API_BUFFERS-$(CONFIG_DRAWBOX_FILTER)   += writable
+FATE_API_BUFFERS-$(call ALLYES, FPS_FILTER VFLIP_FILTER) += rejected
+FATE_API_BUFFERS = $(FATE_API_BUFFERS-yes:%=fate-api-filter-buffers-%)
+FATE_API-$(CONFIG_AVFILTER) += $(FATE_API_BUFFERS)
+$(FATE_API_BUFFERS): $(APITESTSDIR)/api-filter-buffers-test$(EXESUF)
+$(FATE_API_BUFFERS): CMD = run $(APITESTSDIR)/api-filter-buffers-test$(EXESUF) $(@:fate-api-filter-buffers-%=%)
 
 FATE_API-$(HAVE_THREADS) += fate-api-threadmessage
 fate-api-threadmessage: $(APITESTSDIR)/api-threadmessage-test$(EXESUF)

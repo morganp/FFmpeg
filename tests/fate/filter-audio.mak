@@ -341,6 +341,12 @@ fate-filter-channelsplit: SRC = $(TARGET_PATH)/tests/data/asynth-44100-2.wav
 fate-filter-channelsplit: tests/data/asynth-44100-2.wav
 fate-filter-channelsplit: CMD = fmtstdout streamhash -auto_conversion_filters -i $(SRC) -filter_complex asetnsamples=n=1024:p=0,channelsplit
 
+# one output closes early, the other one still gets all 4000 samples
+FATE_AFILTER-$(call FILTERFRAMECRC, AEVALSRC CHANNELSPLIT ATRIM ARESAMPLE, PCM_S16LE_ENCODER) += fate-filter-channelsplit-early-eof
+fate-filter-channelsplit-early-eof: CMD = framecrc -auto_conversion_filters -filter_complex "aevalsrc=0.25|0.5:s=8000:d=0.5,channelsplit[a0][b];[a0]atrim=end_sample=200[a]" -map "[a]" -map "[b]"
+FATE_AFILTER-$(call FILTERFRAMECRC, AEVALSRC ACROSSOVER ATRIM ARESAMPLE, PCM_S16LE_ENCODER) += fate-filter-acrossover-early-eof
+fate-filter-acrossover-early-eof: CMD = framecrc -auto_conversion_filters -filter_complex "aevalsrc=0:s=8000:d=0.5,acrossover=split=1000[a0][b];[a0]atrim=end_sample=200[a]" -map "[a]" -map "[b]"
+
 FATE_AFILTER-$(call FILTERDEMDECENCMUX, JOIN ARESAMPLE, WAV, PCM_S16LE, PCM_S16LE, PCM_S16LE) += fate-filter-join
 fate-filter-join: SRC1 = $(TARGET_PATH)/tests/data/asynth-44100-2.wav
 fate-filter-join: SRC2 = $(TARGET_PATH)/tests/data/asynth-44100-3.wav
@@ -448,6 +454,13 @@ fate-filter-atempo: CMD = pcm -i $(TARGET_PATH)/tests/data/asynth-44100-1.wav -a
 fate-filter-atempo: CMP = oneoff
 fate-filter-atempo: REF = $(SAMPLES)/filter-reference/atempo.pcm
 
+FATE_FILTER_AMOVIE_SEEK = fate-filter-amovie-seek fate-filter-amovie-seek-discontinuity
+fate-filter-amovie-seek-discontinuity: AMOVIE_OPTS = :discontinuity=1
+$(FATE_FILTER_AMOVIE_SEEK): SRC = $(TARGET_SAMPLES)/wav/200828-005.wav
+$(FATE_FILTER_AMOVIE_SEEK): REF = $(SRC_PATH)/tests/ref/fate/filter-amovie-seek
+$(FATE_FILTER_AMOVIE_SEEK): CMD = framecrc -f lavfi -i "amovie='$(SRC)':sp=12.1$(AMOVIE_OPTS)"
+FATE_AFILTER_SAMPLES-$(call FILTERDEMDEC, AMOVIE, WAV, PCM_S16LE) += $(FATE_FILTER_AMOVIE_SEEK)
+
 fate-filter-aloop: CMD = framecrc -filter_complex "sine=r=48000:f=480:d=4,aloop=loop=4:start=48000:size=48000,asetnsamples=9600"
 FATE_AFILTER-$(call ALLYES, SINE_FILTER ALOOP_FILTER ASETNSAMPLES_FILTER PCM_S16LE_ENCODER FRAMECRC_MUXER PIPE_PROTOCOL) += fate-filter-aloop
 
@@ -504,12 +517,13 @@ LAST_FRAME_END    = 2583
 LAST_FRAME_SQUARE = 0.75*(2*mod(floor(n/5)\,2)-1)
 LAST_FRAME_SRC    = s=16000:n=64:d=0.2,aformat=fltp
 LAST_FRAME_TRIM   = atrim=end_sample=$(LAST_FRAME_END)
-LAST_FRAME_GRAPH  = aevalsrc=$(LAST_FRAME_SQUARE):$(LAST_FRAME_SRC),$(LAST_FRAME_TRIM),$(1)[x];aevalsrc=if(lt(n\,$(LAST_FRAME_END))\,$(LAST_FRAME_SQUARE)\,0):$(LAST_FRAME_SRC),$(1),$(LAST_FRAME_TRIM)[y];[x][y]amerge,aeval=not(eq(val(0)\,val(1))):c=mono,aformat=s16
+LAST_FRAME_GRAPH  = aevalsrc=$(LAST_FRAME_SQUARE):$(LAST_FRAME_SRC),$(LAST_FRAME_TRIM),$(1)[x];aevalsrc=if(lt(n\,$(LAST_FRAME_END))\,$(LAST_FRAME_SQUARE)\,0):$(LAST_FRAME_SRC),$(1)[y];[x][y]amerge,aeval=not(eq(val(0)\,val(1))):c=mono,aformat=s16
 
 fate-filter-apsyclip-last-frame: CMD = framecrc -auto_conversion_filters -filter_complex "$(call LAST_FRAME_GRAPH,apsyclip=clip=0.25)"
 FATE_AFILTER-$(call FILTERFRAMECRC, AEVALSRC AFORMAT ATRIM APSYCLIP AMERGE AEVAL ARESAMPLE) += fate-filter-apsyclip-last-frame
 
 fate-filter-adrc-last-frame: CMD = framecrc -auto_conversion_filters -filter_complex "$(call LAST_FRAME_GRAPH,adrc=transfer=min(p\,-24))"
+fate-filter-adrc-last-frame: REF = $(SRC_PATH)/tests/ref/fate/filter-apsyclip-last-frame
 FATE_AFILTER-$(call FILTERFRAMECRC, AEVALSRC AFORMAT ATRIM ADRC AMERGE AEVAL ARESAMPLE) += fate-filter-adrc-last-frame
 
 # 8 silent samples (the order) bring the delay line back to its start, so [y] is [x] delayed

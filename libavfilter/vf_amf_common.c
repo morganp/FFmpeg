@@ -44,6 +44,12 @@
 #include "libavutil/hwcontext_d3d11va.h"
 #endif
 
+typedef struct AMFPendingProps {
+    AVFrame *frame;
+    enum AVColorPrimaries in_primaries;
+    enum AVColorTransferCharacteristic in_trc;
+} AMFPendingProps;
+
 int amf_filter_init(AVFilterContext *avctx)
 {
     AMFFilterContext     *ctx = avctx->priv;
@@ -80,9 +86,9 @@ void amf_filter_uninit(AVFilterContext *avctx)
     }
 
     if (ctx->pending) {
-        AVFrame *props;
+        AMFPendingProps props;
         while (av_fifo_read(ctx->pending, &props, 1) >= 0)
-            av_frame_free(&props);
+            av_frame_free(&props.frame);
         av_fifo_freep2(&ctx->pending);
     }
 
@@ -207,21 +213,65 @@ static void amf_keep_ratio_rect(int in_w, int in_h, int out_w, int out_h, int su
     }
 }
 
-static int amf_queue_props(AVFilterContext *avctx, const AVFrame *in)
+static int64_t amf_surface_color(AMFSurface *surface, const wchar_t *name)
+{
+    AMFVariantStruct var = { 0 };
+    int64_t value = -1;
+
+    if (surface->pVtbl->GetProperty(surface, name, &var) == AMF_OK &&
+        var.type == AMF_VARIANT_INT64)
+        value = var.int64Value;
+    AMFVariantClear(&var);
+    return value;
+}
+
+static void amf_surface_colors(const AMFFilterContext *ctx, AMFPendingProps *props,
+                               AMFSurface *surface)
+{
+    int64_t trc = -1;
+    int64_t primaries = -1;
+
+    if (ctx->in_trc == AMF_COLOR_TRANSFER_CHARACTERISTIC_UNDEFINED)
+        trc = amf_surface_color(surface, AMF_VIDEO_DECODER_COLOR_TRANSFER_CHARACTERISTIC);
+    if (ctx->out_primaries != AMF_COLOR_PRIMARIES_UNDEFINED &&
+        ctx->in_primaries == AMF_COLOR_PRIMARIES_UNDEFINED)
+        primaries = amf_surface_color(surface, AMF_VIDEO_DECODER_COLOR_PRIMARIES);
+
+    if (trc > AMF_COLOR_TRANSFER_CHARACTERISTIC_UNDEFINED &&
+        trc != AMF_COLOR_TRANSFER_CHARACTERISTIC_UNSPECIFIED &&
+        trc != AMF_COLOR_TRANSFER_CHARACTERISTIC_RESERVED &&
+        trc < AVCOL_TRC_NB && av_color_transfer_name(trc))
+        props->in_trc = trc;
+    if (primaries > AMF_COLOR_PRIMARIES_UNDEFINED &&
+        primaries != AMF_COLOR_PRIMARIES_UNSPECIFIED &&
+        primaries != AMF_COLOR_PRIMARIES_RESERVED &&
+        primaries < AVCOL_PRI_NB && av_color_primaries_name(primaries))
+        props->in_primaries = primaries;
+}
+
+static int amf_queue_props(AVFilterContext *avctx, const AVFrame *in, AMFSurface *surface)
 {
     AMFFilterContext *ctx = avctx->priv;
-    AVFrame *props = av_frame_alloc();
+    AMFPendingProps props = {
+        .frame = av_frame_alloc(),
+        .in_primaries = in->color_primaries,
+        .in_trc = in->color_trc,
+    };
     int ret;
 
-    if (!props)
+    if (!props.frame)
         return AVERROR(ENOMEM);
-    props->width  = in->width;
-    props->height = in->height;
-    ret = av_frame_copy_props(props, in);
-    if (ret >= 0)
+    props.frame->width  = in->width;
+    props.frame->height = in->height;
+    ret = av_frame_copy_props(props.frame, in);
+    if (ret >= 0) {
+        if (ctx->out_primaries != AMF_COLOR_PRIMARIES_UNDEFINED ||
+            ctx->out_trc != AMF_COLOR_TRANSFER_CHARACTERISTIC_UNDEFINED)
+            amf_surface_colors(ctx, &props, surface);
         ret = av_fifo_write(ctx->pending, &props, 1);
+    }
     if (ret < 0)
-        av_frame_free(&props);
+        av_frame_free(&props.frame);
     return ret;
 }
 
@@ -264,14 +314,17 @@ static int amf_deliver_output(AVFilterContext *avctx)
     AMFFilterContext             *ctx = avctx->priv;
     AVFilterLink             *outlink = avctx->outputs[0];
     AMFSurface *surface;
-    AVFrame *props, *out;
+    AVFrame *out;
     enum AVColorSpace out_colorspace;
     enum AVColorRange out_color_range;
+    enum AVColorPrimaries in_primaries;
+    enum AVColorTransferCharacteristic in_trc;
     int64_t pts;
-    int ret, last_row, h_cropped, count = 0;
+    int ret, last_row, h_cropped, convert, count = 0;
 
     while ((ret = amf_receive_surface(avctx, ctx->component, &surface)) > 0) {
         AVRational in_wh = { inlink->w, inlink->h };
+        AMFPendingProps props = { 0 };
 
         pts = surface->pVtbl->GetPts(surface);
         out = amf_amfsurface_to_avframe(avctx, surface);
@@ -281,20 +334,25 @@ static int amf_deliver_output(AVFilterContext *avctx)
         if (ctx->outputs_per_input > 1) {
             while (av_fifo_can_read(ctx->pending) > 1) {
                 av_fifo_peek(ctx->pending, &props, 1, 1);
-                if (props->pts > pts)
+                if (props.frame->pts > pts)
                     break;
                 av_fifo_read(ctx->pending, &props, 1);
-                av_frame_free(&props);
+                av_frame_free(&props.frame);
             }
-            props = NULL;
             if (av_fifo_can_read(ctx->pending))
                 av_fifo_peek(ctx->pending, &props, 1, 0);
-            ret = props ? av_frame_copy_props(out, props) : 0;
         } else {
-            props = NULL;
             av_fifo_read(ctx->pending, &props, 1);
-            ret = props ? av_frame_copy_props(out, props) : 0;
-            av_frame_free(&props);
+        }
+        ret = 0;
+        in_primaries = out->color_primaries;
+        in_trc = out->color_trc;
+        if (props.frame) {
+            ret = av_frame_copy_props(out, props.frame);
+            in_primaries = props.in_primaries;
+            in_trc = props.in_trc;
+            if (ctx->outputs_per_input <= 1)
+                av_frame_free(&props.frame);
         }
         if (ret < 0) {
             av_frame_free(&out);
@@ -394,11 +452,43 @@ static int amf_deliver_output(AVFilterContext *avctx)
         if (ctx->out_color_range != AMF_COLOR_RANGE_UNDEFINED)
             out->color_range = out_color_range;
 
+        if (ctx->in_primaries != AMF_COLOR_PRIMARIES_UNDEFINED)
+            in_primaries = ctx->in_primaries;
+        if (ctx->in_trc != AMF_COLOR_TRANSFER_CHARACTERISTIC_UNDEFINED)
+            in_trc = ctx->in_trc;
+        convert = (ctx->out_primaries != AMF_COLOR_PRIMARIES_UNDEFINED &&
+                   ctx->out_primaries != in_primaries) ||
+                  (ctx->out_trc != AMF_COLOR_TRANSFER_CHARACTERISTIC_UNDEFINED &&
+                   ctx->out_trc != in_trc);
         if (ctx->out_primaries != AMF_COLOR_PRIMARIES_UNDEFINED)
             out->color_primaries = ctx->out_primaries;
 
         if (ctx->out_trc != AMF_COLOR_TRANSFER_CHARACTERISTIC_UNDEFINED)
             out->color_trc = ctx->out_trc;
+
+        if (convert) {
+            const AVHWFramesContext *hwfc = out->hw_frames_ctx ?
+                (const AVHWFramesContext *)out->hw_frames_ctx->data : NULL;
+            enum AVPixelFormat fmt = hwfc ? hwfc->sw_format : out->format;
+            enum AVPixelFormat in_fmt = amf_inlink_sw_format(inlink);
+            int known = (ctx->out_primaries != AMF_COLOR_PRIMARIES_UNDEFINED &&
+                         in_primaries != AVCOL_PRI_UNSPECIFIED &&
+                         ctx->out_primaries != in_primaries) ||
+                        (ctx->out_trc != AMF_COLOR_TRANSFER_CHARACTERISTIC_UNDEFINED &&
+                         in_trc != AVCOL_TRC_UNSPECIFIED &&
+                         ctx->out_trc != in_trc);
+
+            // TODO: remove once GPUOpen-LibrariesAndSDKs/AMF#650 is fixed
+            if (known && (fmt == AV_PIX_FMT_P010) == (in_fmt == AV_PIX_FMT_P010)) {
+                av_log(avctx, AV_LOG_ERROR, "Converting the primaries or transfer characteristics "
+                       "from %s to %s is not supported by the AMF runtime\n",
+                       av_get_pix_fmt_name(in_fmt), av_get_pix_fmt_name(fmt));
+                av_frame_free(&out);
+                return AVERROR(ENOSYS);
+            }
+            av_frame_side_data_remove_by_props(&out->side_data, &out->nb_side_data,
+                                               AV_SIDE_DATA_PROP_COLOR_DEPENDENT);
+        }
 
         if (ctx->pre_converter)
             out->colorspace = AVCOL_SPC_RGB;
@@ -524,7 +614,7 @@ int amf_filter_filter_frame(AVFilterLink *inlink, AVFrame *in)
     if (ret < 0)
         goto fail;
 
-    ret = amf_queue_props(avctx, in);
+    ret = amf_queue_props(avctx, in, surface_in);
     if (ret < 0) {
         surface_in->pVtbl->Release(surface_in);
         goto fail;
@@ -758,7 +848,7 @@ int amf_init_filter_config(AVFilterLink *outlink, enum AVPixelFormat *in_format)
         FFSWAP(int, ctx->width, ctx->height);
 
     if (!ctx->pending) {
-        ctx->pending = av_fifo_alloc2(1, sizeof(AVFrame*), AV_FIFO_FLAG_AUTO_GROW);
+        ctx->pending = av_fifo_alloc2(1, sizeof(AMFPendingProps), AV_FIFO_FLAG_AUTO_GROW);
         if (!ctx->pending)
             return AVERROR(ENOMEM);
     }
@@ -833,6 +923,12 @@ int amf_init_filter_config(AVFilterLink *outlink, enum AVPixelFormat *in_format)
         if (err < 0)
             return err;
     }
+    if ((ctx->out_primaries != AMF_COLOR_PRIMARIES_UNDEFINED &&
+         ctx->out_primaries != ctx->in_primaries) ||
+        (ctx->out_trc != AMF_COLOR_TRANSFER_CHARACTERISTIC_UNDEFINED &&
+         ctx->out_trc != ctx->in_trc))
+        av_frame_side_data_remove_by_props(&outlink->side_data, &outlink->nb_side_data,
+                                           AV_SIDE_DATA_PROP_COLOR_DEPENDENT);
 
     hwframes_out->width = outlink->w;
     hwframes_out->height = outlink->h;
@@ -846,12 +942,6 @@ int amf_init_filter_config(AVFilterLink *outlink, enum AVPixelFormat *in_format)
         return AVERROR(ENOMEM);
     }
     return 0;
-}
-
-void amf_free_amfsurface(void *opaque, uint8_t *data)
-{
-    AMFSurface *surface = (AMFSurface*)data;
-    surface->pVtbl->Release(surface);
 }
 
 AVFrame *amf_amfsurface_to_avframe(AVFilterContext *avctx, AMFSurface* pSurface)
@@ -873,10 +963,8 @@ AVFrame *amf_amfsurface_to_avframe(AVFilterContext *avctx, AMFSurface* pSurface)
                 goto fail;
             }
             frame->data[0] = (uint8_t *)pSurface;
-            frame->buf[1] = av_buffer_create((uint8_t *)pSurface, sizeof(AMFSurface),
-                                            amf_free_amfsurface,
-                                            (void*)avctx,
-                                            AV_BUFFER_FLAG_READONLY);
+            frame->buf[1] = ff_amf_surface_buffer_create(ctx->amf_device_ref, pSurface,
+                                                         AV_BUFFER_FLAG_READONLY);
             if (!frame->buf[1])
                 goto fail;
         } else { // FIXME: add processing of other hw formats
@@ -894,11 +982,10 @@ AVFrame *amf_amfsurface_to_avframe(AVFilterContext *avctx, AMFSurface* pSurface)
                 frame->data[0] = plane0->pVtbl->GetNative(plane0);
                 frame->data[1] = (uint8_t*)(intptr_t)0;
 
-                frame->buf[0] = av_buffer_create(NULL,
-                                        0,
-                                        amf_free_amfsurface,
-                                        pSurface,
-                                        AV_BUFFER_FLAG_READONLY);
+                frame->buf[0] = ff_amf_surface_buffer_create(ctx->amf_device_ref, pSurface,
+                                                             AV_BUFFER_FLAG_READONLY);
+                if (!frame->buf[0])
+                    goto fail;
             }
             break;
     #endif
@@ -908,11 +995,10 @@ AVFrame *amf_amfsurface_to_avframe(AVFilterContext *avctx, AMFSurface* pSurface)
                 AMFPlane *plane0 = pSurface->pVtbl->GetPlaneAt(pSurface, 0);
                 frame->data[3] = plane0->pVtbl->GetNative(plane0);
 
-                frame->buf[0] = av_buffer_create(NULL,
-                                        0,
-                                        amf_free_amfsurface,
-                                        pSurface,
-                                        AV_BUFFER_FLAG_READONLY);
+                frame->buf[0] = ff_amf_surface_buffer_create(ctx->amf_device_ref, pSurface,
+                                                             AV_BUFFER_FLAG_READONLY);
+                if (!frame->buf[0])
+                    goto fail;
             }
             break;
     #endif
