@@ -395,6 +395,358 @@ function ff_h264_idct8_add4_neon, export=1
         ret             x12
 endfunc
 
+/*
+ * 10 bit IDCT. Coefficients are 32 bits. The residual saturates to 16 bits,
+ * which cannot change the result after clipping.
+ */
+
+// Add the residual in \r to the samples in \d and clip, v0 = 0, v1 = 1023
+.macro  idct_add_clip_10 r, d
+        sqadd           \r\().8h, \r\().8h, \d\().8h
+        smax            \r\().8h, \r\().8h, v0.8h
+        smin            \r\().8h, \r\().8h, v1.8h
+.endm
+
+.macro  idct4_1d_10     r0, r1, r2, r3
+        add             v4.4s,  \r0\().4s, \r2\().4s
+        sshr            v6.4s,  \r1\().4s, #1
+        sshr            v7.4s,  \r3\().4s, #1
+        sub             v5.4s,  \r0\().4s, \r2\().4s
+        sub             v6.4s,  v6.4s,  \r3\().4s
+        add             v7.4s,  \r1\().4s, v7.4s
+        add             \r0\().4s, v4.4s, v7.4s
+        add             \r1\().4s, v5.4s, v6.4s
+        sub             \r2\().4s, v5.4s, v6.4s
+        sub             \r3\().4s, v4.4s, v7.4s
+.endm
+
+.macro  transpose_4x4S_10 r0, r1, r2, r3
+        trn1            v4.4s,  \r0\().4s, \r1\().4s
+        trn2            v5.4s,  \r0\().4s, \r1\().4s
+        trn1            v6.4s,  \r2\().4s, \r3\().4s
+        trn2            v7.4s,  \r2\().4s, \r3\().4s
+        trn1            \r0\().2d, v4.2d, v6.2d
+        trn1            \r1\().2d, v5.2d, v7.2d
+        trn2            \r2\().2d, v4.2d, v6.2d
+        trn2            \r3\().2d, v5.2d, v7.2d
+.endm
+
+// Clobbers x3, v0-v7, v16-v19 and advances x0, leaves x1 unchanged
+function ff_h264_idct_add_neon_10, export=1
+.L_ff_h264_idct_add_neon_10:
+        ld1             {v16.4s, v17.4s, v18.4s, v19.4s}, [x1]
+        mov             w3,  #32
+        movi            v0.2d,  #0
+        fmov            s2,  w3
+        movi            v1.2d,  #0
+        add             v16.4s, v16.4s, v2.4s
+        stp             q0,  q1,  [x1]
+        stp             q0,  q1,  [x1, #32]
+
+        idct4_1d_10     v16, v17, v18, v19
+        transpose_4x4S_10 v16, v17, v18, v19
+        idct4_1d_10     v16, v17, v18, v19
+
+        mov             x3,  x0
+        ld1             {v2.d}[0], [x0], x2
+        sqshrn          v16.4h, v16.4s, #6
+        ld1             {v2.d}[1], [x0], x2
+        sqshrn          v18.4h, v18.4s, #6
+        ld1             {v3.d}[0], [x0], x2
+        sqshrn2         v16.8h, v17.4s, #6
+        ld1             {v3.d}[1], [x0], x2
+        sqshrn2         v18.8h, v19.4s, #6
+        mvni            v1.8h,  #0xFC, lsl #8           // 1023 for clipping
+        idct_add_clip_10 v16, v2
+        idct_add_clip_10 v18, v3
+        st1             {v16.d}[0], [x3], x2
+        st1             {v16.d}[1], [x3], x2
+        st1             {v18.d}[0], [x3], x2
+        st1             {v18.d}[1], [x3], x2
+        ret
+endfunc
+
+// Load the rounded DC into the low half of v2, clear it, set up v0 and v1
+.macro  idct_dc_10
+        ld1r            {v2.4s}, [x1]
+        str             wzr, [x1]
+        movi            v0.8h,  #0
+        mvni            v1.8h,  #0xFC, lsl #8           // 1023 for clipping
+        srshr           v2.4s,  v2.4s,  #6
+        sqxtn           v2.4h,  v2.4s
+.endm
+
+function ff_h264_idct_dc_add_neon_10, export=1
+.L_ff_h264_idct_dc_add_neon_10:
+        idct_dc_10
+        add             x3,  x0,  x2, lsl #1
+        ldr             d3,  [x0]
+        ldr             d4,  [x0, x2]
+        ldr             d5,  [x3]
+        ldr             d6,  [x3, x2]
+        idct_add_clip_10 v3, v2
+        idct_add_clip_10 v4, v2
+        idct_add_clip_10 v5, v2
+        idct_add_clip_10 v6, v2
+        str             d3,  [x0]
+        str             d4,  [x0, x2]
+        str             d5,  [x3]
+        str             d6,  [x3, x2]
+        ret
+endfunc
+
+function ff_h264_idct8_dc_add_neon_10, export=1
+.L_ff_h264_idct8_dc_add_neon_10:
+        idct_dc_10
+        dup             v2.2d,  v2.d[0]
+        mov             x3,  x0
+        mov             w1,  #2
+1:
+        ld1             {v4.8h}, [x0], x2
+        ld1             {v5.8h}, [x0], x2
+        ld1             {v6.8h}, [x0], x2
+        ld1             {v7.8h}, [x0], x2
+        subs            w1,  w1,  #1
+        idct_add_clip_10 v4, v2
+        idct_add_clip_10 v5, v2
+        idct_add_clip_10 v6, v2
+        idct_add_clip_10 v7, v2
+        st1             {v4.8h}, [x3], x2
+        st1             {v5.8h}, [x3], x2
+        st1             {v6.8h}, [x3], x2
+        st1             {v7.8h}, [x3], x2
+        b.ne            1b
+        ret
+endfunc
+
+.macro  idct8_1d_10     r0, r1, r2, r3, r4, r5, r6, r7
+        add             v0.4s,  \r0\().4s, \r4\().4s    // a0
+        sub             v1.4s,  \r0\().4s, \r4\().4s    // a2
+        sshr            v2.4s,  \r2\().4s, #1
+        sshr            v3.4s,  \r6\().4s, #1
+        sub             v2.4s,  v2.4s,  \r6\().4s        // a4
+        add             v3.4s,  v3.4s,  \r2\().4s        // a6
+        add             \r0\().4s, v0.4s, v3.4s          // b0
+        sub             \r6\().4s, v0.4s, v3.4s          // b6
+        add             \r2\().4s, v1.4s, v2.4s          // b2
+        sub             \r4\().4s, v1.4s, v2.4s          // b4
+
+        sub             v0.4s,  \r5\().4s, \r3\().4s
+        add             v1.4s,  \r1\().4s, \r7\().4s
+        sub             v2.4s,  \r7\().4s, \r1\().4s
+        add             v3.4s,  \r3\().4s, \r5\().4s
+        sub             v0.4s,  v0.4s,  \r7\().4s
+        sub             v1.4s,  v1.4s,  \r3\().4s
+        add             v2.4s,  v2.4s,  \r5\().4s
+        add             v3.4s,  v3.4s,  \r1\().4s
+        sshr            v4.4s,  \r7\().4s, #1
+        sshr            v5.4s,  \r3\().4s, #1
+        sshr            v6.4s,  \r5\().4s, #1
+        sshr            v7.4s,  \r1\().4s, #1
+        sub             v0.4s,  v0.4s,  v4.4s            // a1
+        sub             v1.4s,  v1.4s,  v5.4s            // a3
+        add             v2.4s,  v2.4s,  v6.4s            // a5
+        add             v3.4s,  v3.4s,  v7.4s            // a7
+
+        sshr            v4.4s,  v3.4s,  #2
+        sshr            v5.4s,  v2.4s,  #2
+        sshr            v6.4s,  v1.4s,  #2
+        sshr            v7.4s,  v0.4s,  #2
+        add             v4.4s,  v4.4s,  v0.4s            // b1
+        add             v5.4s,  v5.4s,  v1.4s            // b3
+        sub             v6.4s,  v6.4s,  v2.4s            // b5
+        sub             v7.4s,  v3.4s,  v7.4s            // b7
+
+        sub             \r7\().4s, \r0\().4s, v7.4s
+        add             \r0\().4s, \r0\().4s, v7.4s
+        add             \r1\().4s, \r2\().4s, v6.4s
+        sub             v0.4s,       \r2\().4s, v6.4s
+        add             \r2\().4s, \r4\().4s, v5.4s
+        sub             \r5\().4s, \r4\().4s, v5.4s
+        add             \r3\().4s, \r6\().4s, v4.4s
+        sub             \r4\().4s, \r6\().4s, v4.4s
+        mov             \r6\().16b, v0.16b
+.endm
+
+// Clobbers x3, v0-v7, v16-v31 and advances x0, leaves x1 unchanged
+function ff_h264_idct8_add_neon_10, export=1
+.L_ff_h264_idct8_add_neon_10:
+        mov             x3,  x1
+        // Even registers hold columns 0 to 3, odd registers columns 4 to 7
+        ld1             {v16.4s, v17.4s, v18.4s, v19.4s}, [x3], #64
+        ld1             {v20.4s, v21.4s, v22.4s, v23.4s}, [x3], #64
+        ld1             {v24.4s, v25.4s, v26.4s, v27.4s}, [x3], #64
+        ld1             {v28.4s, v29.4s, v30.4s, v31.4s}, [x3]
+        mov             w3,  #32
+        movi            v0.2d,  #0
+        fmov            s2,  w3
+        movi            v1.2d,  #0
+        add             v16.4s, v16.4s, v2.4s
+  .irp i, 0, 32, 64, 96, 128, 160, 192, 224
+        stp             q0,  q1,  [x1, #\i]
+  .endr
+
+        idct8_1d_10     v16, v18, v20, v22, v24, v26, v28, v30
+        idct8_1d_10     v17, v19, v21, v23, v25, v27, v29, v31
+        transpose_4x4S_10 v16, v18, v20, v22
+        transpose_4x4S_10 v17, v19, v21, v23
+        transpose_4x4S_10 v24, v26, v28, v30
+        transpose_4x4S_10 v25, v27, v29, v31
+        idct8_1d_10     v16, v18, v20, v22, v17, v19, v21, v23
+        idct8_1d_10     v24, v26, v28, v30, v25, v27, v29, v31
+
+        // Rows 0 to 7 in v16, v18, v20, v22, v17, v19, v21, v23
+        sqshrn          v16.4h, v16.4s, #6
+        sqshrn          v18.4h, v18.4s, #6
+        sqshrn          v20.4h, v20.4s, #6
+        sqshrn          v22.4h, v22.4s, #6
+        sqshrn          v17.4h, v17.4s, #6
+        sqshrn          v19.4h, v19.4s, #6
+        sqshrn          v21.4h, v21.4s, #6
+        sqshrn          v23.4h, v23.4s, #6
+        sqshrn2         v16.8h, v24.4s, #6
+        sqshrn2         v18.8h, v26.4s, #6
+        sqshrn2         v20.8h, v28.4s, #6
+        sqshrn2         v22.8h, v30.4s, #6
+        sqshrn2         v17.8h, v25.4s, #6
+        sqshrn2         v19.8h, v27.4s, #6
+        sqshrn2         v21.8h, v29.4s, #6
+        sqshrn2         v23.8h, v31.4s, #6
+
+        mov             x3,  x0
+        movi            v0.8h,  #0
+        mvni            v1.8h,  #0xFC, lsl #8           // 1023 for clipping
+  .irp i, 24, 25, 26, 27, 28, 29, 30, 31
+        ld1             {v\i\().8h}, [x0], x2
+  .endr
+        idct_add_clip_10 v16, v24
+        idct_add_clip_10 v18, v25
+        idct_add_clip_10 v20, v26
+        idct_add_clip_10 v22, v27
+        idct_add_clip_10 v17, v28
+        idct_add_clip_10 v19, v29
+        idct_add_clip_10 v21, v30
+        idct_add_clip_10 v23, v31
+  .irp i, 16, 18, 20, 22, 17, 19, 21, 23
+        st1             {v\i\().8h}, [x3], x2
+  .endr
+        ret
+endfunc
+
+function ff_h264_idct_add16_neon_10, export=1
+        mov             x12, x30
+        mov             x6,  x0                         // dest
+        mov             x5,  x1                         // block_offset
+        mov             x9,  x2                         // block
+        mov             x2,  x3                         // stride
+        movrel          x7,  scan8
+        mov             w10, #16
+1:      ldrb            w3,  [x7], #1
+        ldrsw           x0,  [x5], #4
+        ldrb            w3,  [x4, w3, uxtw]             // nnzc[scan8[i]]
+        cbz             w3,  3f
+        ldr             w8,  [x9]
+        add             x0,  x0,  x6
+        mov             x1,  x9
+        cmp             w3,  #1
+        ccmp            w8,  #0,  #4,  eq
+        b.ne            2f
+        bl              .L_ff_h264_idct_add_neon_10
+        b               3f
+2:      bl              .L_ff_h264_idct_dc_add_neon_10
+3:      subs            w10, w10, #1
+        add             x9,  x9,  #64
+        b.ne            1b
+        ret             x12
+endfunc
+
+// Blocks with a separately coded DC: w10 blocks at x9, the offsets at x5 and
+// the scan8 entries at x7 are consumed, x6 is the destination, x2 the stride
+function idct_add_intra_neon_10
+        mov             x11, x30
+1:      ldrb            w3,  [x7], #1
+        ldrsw           x0,  [x5], #4
+        ldrb            w3,  [x4, w3, uxtw]             // nnzc[scan8[i]]
+        ldr             w8,  [x9]
+        add             x0,  x0,  x6
+        mov             x1,  x9
+        cbnz            w3,  2f
+        cbz             w8,  3f
+        bl              .L_ff_h264_idct_dc_add_neon_10
+        b               3f
+2:      bl              .L_ff_h264_idct_add_neon_10
+3:      subs            w10, w10, #1
+        add             x9,  x9,  #64
+        b.ne            1b
+        ret             x11
+endfunc
+
+function ff_h264_idct_add16intra_neon_10, export=1
+        mov             x6,  x0
+        mov             x5,  x1
+        mov             x9,  x2
+        mov             x2,  x3
+        movrel          x7,  scan8
+        mov             w10, #16
+        b               idct_add_intra_neon_10
+endfunc
+
+.macro  idct_add8_10    name, chroma422
+function ff_h264_idct_\name\()_neon_10, export=1
+        mov             x12, x30
+        ldp             x6,  x13, [x0]                  // dest[0], dest[1]
+        mov             x14, x1                         // block_offset
+        mov             x15, x2                         // block
+        mov             x2,  x3                         // stride
+  .irp plane, 1, 2
+        movrel          x7,  scan8, 16 * \plane
+        add             x5,  x14, #16 * 4 * \plane
+        add             x9,  x15, #16 * 64 * \plane
+        mov             w10, #4
+        bl              idct_add_intra_neon_10
+    .if \chroma422
+        // x9 is at block 4 now, the other two arrays skip 4 entries
+        add             x7,  x7,  #4
+        add             x5,  x5,  #4 * 4
+        mov             w10, #4
+        bl              idct_add_intra_neon_10
+    .endif
+        mov             x6,  x13
+  .endr
+        ret             x12
+endfunc
+.endm
+
+        idct_add8_10    add8,     0
+        idct_add8_10    add8_422, 1
+
+function ff_h264_idct8_add4_neon_10, export=1
+        mov             x12, x30
+        mov             x6,  x0
+        mov             x5,  x1
+        mov             x9,  x2
+        mov             x2,  x3
+        movrel          x7,  scan8
+        mov             w10, #4
+1:      ldrb            w3,  [x7], #4
+        ldrsw           x0,  [x5], #16
+        ldrb            w3,  [x4, w3, uxtw]
+        cbz             w3,  3f
+        ldr             w8,  [x9]
+        add             x0,  x0,  x6
+        mov             x1,  x9
+        cmp             w3,  #1
+        ccmp            w8,  #0,  #4,  eq
+        b.ne            2f
+        bl              .L_ff_h264_idct8_add_neon_10
+        b               3f
+2:      bl              .L_ff_h264_idct8_dc_add_neon_10
+3:      subs            w10, w10, #1
+        add             x9,  x9,  #256
+        b.ne            1b
+        ret             x12
+endfunc
+
 const   scan8
         .byte           4+ 1*8, 5+ 1*8, 4+ 2*8, 5+ 2*8
         .byte           6+ 1*8, 7+ 1*8, 6+ 2*8, 7+ 2*8
